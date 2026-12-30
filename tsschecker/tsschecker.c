@@ -911,6 +911,7 @@ int downloadPartialzip(const char *url, const char *file, const char *dst){
 
 char *getBuildManifest(char *url, const char *device, const char *version, const char *buildID, int isOta){
     struct stat st = {0};
+    plist_t manifest = NULL;
     size_t len = strlen(MANIFEST_SAVE_PATH) + strlen(DIRECTORY_DELIMITER_STR) + strlen(device) + strlen(".plist") + 1;
     if (version) len += strlen("_") + strlen(version);
     if (buildID) len += strlen("_") + strlen(buildID);
@@ -987,13 +988,17 @@ char *getBuildManifest(char *url, const char *device, const char *version, const
     fseek(f, 0, SEEK_SET);
     
     //load it
-    char *buildmanifest = malloc(fsize + 1);
-    fread(buildmanifest, fsize, 1, f);
-    buildmanifest[fsize] = '\0';
+    char *buildmanifest = malloc(fsize + sizeof(char));
+    fread(buildmanifest, fsize, sizeof(char), f);
     fclose(f);
     
+    if (plist_is_binary(buildmanifest, fsize)) {
+        plist_from_bin(buildmanifest, fsize, &manifest);
+    } else {
+        plist_from_xml(buildmanifest, fsize, &manifest);
+    }
     free(fileDir);
-    return buildmanifest;
+    return manifest;
 }
 
 t_bbdevice getBBDeviceInfo(const char *deviceModel){
@@ -1369,14 +1374,12 @@ int tss_populate_random(plist_t tssreq, int is64bit, int hasSEP, t_devicevals *d
     return rt;
 }
 
-int tssrequest(plist_t *tssreqret, char *buildManifest, t_devicevals *devVals, t_basebandMode basebandMode){
+int tssrequest(plist_t *tssreqret, plist_t manifest, t_devicevals *devVals, t_basebandMode basebandMode){
 #define reterror(a...) {error(a); error = -1; goto error;}
     int error = 0;
-    plist_t manifest = NULL;
     plist_t tssparameter = plist_new_dict();
     plist_t tssreq = tss_request_new(NULL);
     plist_t id0 = NULL;
-    plist_from_xml(buildManifest, (unsigned)strlen(buildManifest), &manifest);
     
 getID0:
     id0 = (devVals->deviceBoard)
@@ -1476,21 +1479,18 @@ getID0:
     
     *tssreqret = tssreq;
 error:
-    if (manifest) plist_free(manifest);
     if (tssparameter) plist_free(tssparameter);
     if (error) (void)(plist_free(tssreq)), *tssreqret = NULL;
     return error;
 #undef reterror
 }
 
-int cryptextssrequest(plist_t *tssreqret, char *buildManifest, t_devicevals *devVals){
+int cryptextssrequest(plist_t *tssreqret, plist_t manifest, t_devicevals *devVals){
 #define reterror(a...) {error(a); error = -1; goto error;}
     int error = 0;
-    plist_t manifest = NULL;
     plist_t tssparameter = plist_new_dict();
     plist_t tssreq = tss_request_new(NULL);
     plist_t id0 = NULL;
-    plist_from_xml(buildManifest, (unsigned)strlen(buildManifest), &manifest);
 
 getID0:
     id0 = (devVals->deviceBoard)
@@ -1526,14 +1526,13 @@ getID0:
 
     *tssreqret = tssreq;
 error:
-    if (manifest) plist_free(manifest);
     if (tssparameter) plist_free(tssparameter);
     if (error) (void)(plist_free(tssreq)), *tssreqret = NULL;
     return error;
 #undef reterror
 }
 
-int isManifestBufSignedForDevice(char *buildManifestBuffer, t_devicevals *devVals, t_basebandMode basebandMode, const char* server_url_string){
+int isManifestBufSignedForDevice(plist_t manifest, t_devicevals *devVals, t_basebandMode basebandMode, const char* server_url_string){
 #define reterror(a ...) {error(a); isSigned = -1; goto error;}
     int isSigned = 0;
     plist_t tssreq = NULL;
@@ -1543,7 +1542,7 @@ int isManifestBufSignedForDevice(char *buildManifestBuffer, t_devicevals *devVal
     plist_t apticket3 = NULL;
     plist_t cryptexticket = NULL;
 
-    if (tssrequest(&tssreq, buildManifestBuffer, devVals, basebandMode))
+    if (tssrequest(&tssreq, manifest, devVals, basebandMode))
         reterror("[TSSR] failed to build tss request\n");
 
     isSigned = ((apticket = tss_request_send(tssreq, server_url_string)) > 0);
@@ -1554,7 +1553,7 @@ int isManifestBufSignedForDevice(char *buildManifestBuffer, t_devicevals *devVal
             plist_t tssreq2 = NULL;
             info("[TSSC] Also requesting APTicket for installType=Update\n");
             devVals->installType = kInstallTypeUpdate;
-            if (tssrequest(&tssreq2, buildManifestBuffer, devVals, basebandMode)){
+            if (tssrequest(&tssreq2, manifest, devVals, basebandMode)){
                 warning("[TSSR] failed to build tssrequest for alternative installType\n");
             }else{
                 apticket2 = tss_request_send(tssreq2, server_url_string);
@@ -1628,7 +1627,7 @@ int isManifestBufSignedForDevice(char *buildManifestBuffer, t_devicevals *devVal
                                         || !strcasecmp(devVals->deviceModel, "Appletv11,1") || !strcasecmp(devVals->deviceModel, "Appletv14,1"))) {
                 save_apticket3 = false;
             }
-            if(save_apticket3 && !tssrequest(&tssreq2, buildManifestBuffer, devVals, kBasebandModeWithoutBaseband)) {
+            if(save_apticket3 && !tssrequest(&tssreq2, manifest, devVals, kBasebandModeWithoutBaseband)) {
                 apticket3 = tss_request_send(tssreq2, server_url_string);
                 if (print_tss_response) {
                     debug_plist2(apticket3);
@@ -1640,16 +1639,13 @@ int isManifestBufSignedForDevice(char *buildManifestBuffer, t_devicevals *devVal
         }
         if(devVals->cryptexnonce && devVals->parsedCryptexnonceLen) {
           info("[TSSC] Also requesting Cryptex1 Ticket\n");
-          if(!cryptextssrequest(&cryptextssreq, buildManifestBuffer, devVals)) {
+          if(!cryptextssrequest(&cryptextssreq, manifest, devVals)) {
           cryptexticket = tss_request_send(cryptextssreq, server_url_string);
           if (print_tss_response) {
             debug_plist2(cryptexticket);
           }
         }
         }
-
-        plist_t manifest = 0;
-        plist_from_xml(buildManifestBuffer, (unsigned)strlen(buildManifestBuffer), &manifest);
         plist_t build = plist_dict_get_item(manifest, "ProductBuildVersion");
         char *cbuild = 0;
         plist_get_string_val(build, &cbuild);
@@ -1747,7 +1743,7 @@ int isManifestSignedForDevice(const char *buildManifestPath, t_devicevals *devVa
 
     debug("[TSSC] opening %s\n",buildManifestPath);
     //filehandling
-    FILE *fmanifest = fopen(buildManifestPath, "r");
+    FILE *fmanifest = fopen(buildManifestPath, "rb");
     if (!fmanifest) reterror("[TSSC] ERROR: file %s not found!\n",buildManifestPath);
     fseek(fmanifest, 0, SEEK_END);
     long fsize = ftell(fmanifest);
@@ -1756,8 +1752,13 @@ int isManifestSignedForDevice(const char *buildManifestPath, t_devicevals *devVa
     bufManifest[fsize] = '\0';
     fread(bufManifest, fsize, 1, fmanifest);
     fclose(fmanifest);
+
+    if (plist_is_binary(bufManifest, fsize)) {
+        plist_from_bin(bufManifest, fsize, &manifest);
+    } else {
+        plist_from_xml(bufManifest, fsize, &manifest);
+    }
     
-    plist_from_xml(bufManifest, (unsigned)strlen(bufManifest), &manifest);
     if (!manifest)
         reterror("[TSSC] failed to load manifest\n");
     
@@ -1798,7 +1799,7 @@ int isManifestSignedForDevice(const char *buildManifestPath, t_devicevals *devVa
     reterror("[TSSC] selected device can't be used with that buildmanifest\n");
     
 checkedDeviceModel:
-    isSigned = isManifestBufSignedForDevice(bufManifest, devVals, versVals->basebandMode, server_url_string);
+    isSigned = isManifestBufSignedForDevice(manifest, devVals, versVals->basebandMode, server_url_string);
     
 error:
     if (manifest) plist_free(manifest);
